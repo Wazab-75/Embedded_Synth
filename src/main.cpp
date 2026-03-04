@@ -2,17 +2,62 @@
 #include <U8g2lib.h>
 #include <bitset>
 #include <STM32FreeRTOS.h>
+#include <ES_CAN.h>
 
+
+class Knob {
+  private:
+    volatile int32_t rotation;
+    int32_t minimum;
+    int32_t maximum;
+    uint8_t prevAB;
+
+  public:
+    Knob(int32_t min, int32_t max, int32_t initial)
+      : rotation(initial), minimum(min), maximum(max), prevAB(0b00) {}
+
+    void setLimits(int32_t min, int32_t max) {
+      minimum = min;
+      maximum = max;
+      int32_t current = __atomic_load_n(&rotation, __ATOMIC_RELAXED);
+      if (current < min) __atomic_store_n(&rotation, min, __ATOMIC_RELAXED);
+      if (current > max) __atomic_store_n(&rotation, max, __ATOMIC_RELAXED);
+    }
+
+    void update(bool inputA, bool inputB) {
+      uint8_t currAB = (inputB << 1) | inputA;
+      int32_t delta = 0;
+      if      (prevAB == 0b00 && currAB == 0b01) delta =  1;
+      else if (prevAB == 0b11 && currAB == 0b10) delta =  1;
+      else if (prevAB == 0b10 && currAB == 0b11) delta = -1;
+      else if (prevAB == 0b01 && currAB == 0b00) delta = -1;
+      prevAB = currAB;
+
+      int32_t newRotation = __atomic_load_n(&rotation, __ATOMIC_RELAXED) + delta;
+      if (newRotation < minimum) newRotation = minimum;
+      if (newRotation > maximum) newRotation = maximum;
+      __atomic_store_n(&rotation, newRotation, __ATOMIC_RELAXED);
+    }
+
+    int32_t getRotation() {
+      return __atomic_load_n(&rotation, __ATOMIC_RELAXED);
+    }
+};
 
 //Constants
   const uint32_t interval = 100; //Display update interval
   volatile uint32_t currentStepSize = 0;
   volatile const char* currentNote = "";
+  QueueHandle_t msgInQ;
+  QueueHandle_t msgOutQ;
+  SemaphoreHandle_t CAN_TX_Semaphore;
+
+  Knob knob3(0, 8, 8);
 
   struct {
     std::bitset<32> inputs;
+    uint8_t RX_Message[8];
     SemaphoreHandle_t mutex;
-    int32_t rotation = 0;
   } sysState;
 
 //Pin definitions
@@ -53,6 +98,7 @@ void sampleISR() {
   phaseAcc += currentStepSize;
 
   int32_t Vout = (phaseAcc >> 24) - 128;
+  Vout = Vout >> (8 - knob3.getRotation());
   analogWrite(OUTR_PIN, Vout + 128);
 }
 
@@ -69,6 +115,10 @@ void setOutMuxBit(const uint8_t bitIdx, const bool value) {
 }
 
 void scanKeysTask(void * pvParameters);
+void decodeTask(void * pvParameters);
+void CAN_TX_Task(void * pvParameters);
+void CAN_RX_ISR(void);
+void CAN_TX_ISR(void);
 
 void setup() {
   // put your setup code here, to run once:
@@ -100,6 +150,18 @@ void setup() {
 
   sysState.mutex = xSemaphoreCreateMutex();
 
+  // Initialise message queues
+  msgInQ = xQueueCreate(36,8);
+  msgOutQ = xQueueCreate(36,8);
+
+  //Initialise CAN
+  CAN_Init(true);
+  CAN_RegisterRX_ISR(CAN_RX_ISR);
+  CAN_RegisterTX_ISR(CAN_TX_ISR);
+  setCANFilter(0x123,0x7ff);
+  CAN_TX_Semaphore = xSemaphoreCreateCounting(3,3);
+  CAN_Start();
+
   //Initialise UART
   Serial.begin(9600);
   Serial.println("Hello World");
@@ -119,7 +181,47 @@ void setup() {
     &scanKeysHandle /* Pointer to store the task handle */
   );
 
+  TaskHandle_t decodeHandle = NULL;
+  xTaskCreate(
+    decodeTask,       /* Function that implements the task */
+    "decode",         /* Text name for the task */
+    64,               /* Stack size in words, not bytes */
+    NULL,             /* Parameter passed into the task */
+    2,                /* Task priority */
+    &decodeHandle     /* Pointer to store the task handle */
+  );
+
+  TaskHandle_t canTxHandle = NULL;
+  xTaskCreate(
+    CAN_TX_Task,      /* Function that implements the task */
+    "CAN_TX",         /* Text name for the task */
+    64,               /* Stack size in words, not bytes */
+    NULL,             /* Parameter passed into the task */
+    2,                /* Task priority */
+    &canTxHandle      /* Pointer to store the task handle */
+  );
+
   vTaskStartScheduler();
+}
+
+void CAN_RX_ISR (void) {
+	uint8_t RX_Message_ISR[8];
+	uint32_t ID;
+	CAN_RX(ID, RX_Message_ISR);
+	xQueueSendFromISR(msgInQ, RX_Message_ISR, NULL);
+}
+
+void CAN_TX_ISR (void) {
+	xSemaphoreGiveFromISR(CAN_TX_Semaphore, NULL);
+}
+
+void CAN_TX_Task (void * pvParameters) {
+	uint8_t msgOut[8];
+	while (1) {
+		xQueueReceive(msgOutQ, msgOut, portMAX_DELAY);
+		xSemaphoreTake(CAN_TX_Semaphore, portMAX_DELAY);
+		CAN_TX(0x123, msgOut);
+	}
 }
 
 void setRow(uint8_t rowIdx){
@@ -162,11 +264,37 @@ const char* noteNames[] = {
     "C4", "C#", "D4", "D#", "E4", "F4", "F#", "G4", "G#", "A4", "A#", "B4"
 };
 
+void decodeTask(void * pvParameters) {
+  while(1){
+    uint8_t localMsg[8];
+    xQueueReceive(msgInQ, localMsg, portMAX_DELAY);
+
+    xSemaphoreTake(sysState.mutex, portMAX_DELAY);
+    memcpy(sysState.RX_Message, localMsg, 8);
+    xSemaphoreGive(sysState.mutex);
+
+    uint8_t type = localMsg[0];
+    uint8_t octave = localMsg[1];
+    uint8_t note = localMsg[2];
+
+    if (type == 'R') {
+      __atomic_store_n(&currentStepSize, (uint32_t)0, __ATOMIC_RELAXED);
+    } else if (type == 'P') {
+      uint32_t stepSize = stepSizes[note];
+      if (octave > 4) {
+        stepSize <<= (octave - 4);
+      } else if (octave < 4) {
+        stepSize >>= (4 - octave);
+      }
+      __atomic_store_n(&currentStepSize, stepSize, __ATOMIC_RELAXED);
+    }
+  }
+}
+
 void scanKeysTask(void * pvParameters) {
   const TickType_t xFrequency = 20/portTICK_PERIOD_MS;
   TickType_t xLastWakeTime = xTaskGetTickCount();
-
-  uint8_t prevKnob3AB = 0b00;
+  std::bitset<12> prevKeys(0xFFF); // all keys released initially (active low)
 
   while(1){
     vTaskDelayUntil( &xLastWakeTime, xFrequency );
@@ -184,20 +312,30 @@ void scanKeysTask(void * pvParameters) {
       xSemaphoreGive(sysState.mutex);
     }
 
-    // Decode knob 3: A = row3 col0 (bit 12), B = row3 col1 (bit 13)
-    uint8_t currKnob3AB = (sysState.inputs[13] << 1) | sysState.inputs[12];
-    int8_t rotation = 0;
-    if      (prevKnob3AB == 0b00 && currKnob3AB == 0b01) rotation =  1;
-    else if (prevKnob3AB == 0b11 && currKnob3AB == 0b10) rotation =  1;
-    else if (prevKnob3AB == 0b10 && currKnob3AB == 0b11) rotation = -1;
-    else if (prevKnob3AB == 0b01 && currKnob3AB == 0b00) rotation = -1;
-    prevKnob3AB = currKnob3AB;
+    // Update knob 3: A = row3 col0 (bit 12), B = row3 col1 (bit 13)
+    knob3.update(sysState.inputs[12], sysState.inputs[13]);
 
     xSemaphoreTake(sysState.mutex, portMAX_DELAY);
-    sysState.rotation += rotation;
-    xSemaphoreGive(sysState.mutex);
 
-    xSemaphoreTake(sysState.mutex, portMAX_DELAY);
+    // Detect key state changes and send CAN message
+    uint8_t octave = 4;
+    for(int i = 0; i < 12; i++){
+      bool currKey = sysState.inputs[i];
+      bool prevKey = prevKeys[i];
+      if (currKey != prevKey) {
+        uint8_t TX_Message[8] = {0};
+        if (currKey == 0) {
+          TX_Message[0] = 'P';
+        } else {
+          TX_Message[0] = 'R';
+        }
+        TX_Message[1] = octave;
+        TX_Message[2] = i;
+        xQueueSend(msgOutQ, TX_Message, portMAX_DELAY);
+      }
+      prevKeys[i] = currKey;
+    }
+
     for(int i = 0; i < 12; i++){
       if(sysState.inputs[i] == 0){
         tempStepSize = stepSizes[i];
@@ -211,9 +349,7 @@ void scanKeysTask(void * pvParameters) {
 }
 
 void loop() {
-  // put your main code here, to run repeatedly:
   static uint32_t next = millis();
-  static uint32_t count = 0;
 
   while (millis() < next);  //Wait for next interval
 
@@ -222,15 +358,19 @@ void loop() {
   //Update display
   u8g2.clearBuffer();         // clear the internal memory
   u8g2.setFont(u8g2_font_ncenB08_tr); // choose a suitable font
-  u8g2.drawStr(0,10,"Helllo World!");  // write something to the internal memory
+
   u8g2.setCursor(2,20);
   xSemaphoreTake(sysState.mutex, portMAX_DELAY);
   u8g2.print(sysState.inputs.to_ulong(),HEX);
+  u8g2.setCursor(66,30);
+  u8g2.print((char) sysState.RX_Message[0]);
+  u8g2.print(sysState.RX_Message[1]);
+  u8g2.print(sysState.RX_Message[2]);
   xSemaphoreGive(sysState.mutex);
+
   u8g2.drawStr(2, 30, (const char*)currentNote);
   u8g2.sendBuffer();          // transfer internal memory to the display
 
   //Toggle LED
   digitalToggle(LED_BUILTIN);
-  
 }
