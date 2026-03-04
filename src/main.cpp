@@ -44,6 +44,11 @@ class Knob {
     }
 };
 
+//Waveform selection
+  enum Waveform { SAWTOOTH, SQUARE, TRIANGLE, WAVEFORM_COUNT };
+  const char* waveformNames[] = { "Saw", "Sqr", "Tri" };
+  volatile uint8_t currentWaveform = SAWTOOTH;
+
 //Constants
   const uint32_t interval = 100; //Display update interval
   volatile uint32_t currentStepSize = 0;
@@ -97,7 +102,21 @@ void sampleISR() {
   static uint32_t phaseAcc = 0;
   phaseAcc += currentStepSize;
 
-  int32_t Vout = (phaseAcc >> 24) - 128;
+  int32_t Vout;
+  uint8_t waveform = __atomic_load_n(&currentWaveform, __ATOMIC_RELAXED);
+  switch (waveform) {
+    case SQUARE:
+      Vout = (phaseAcc >> 31) ? 127 : -128;
+      break;
+    case TRIANGLE:
+      Vout = (phaseAcc >> 23) < 128 ? (int32_t)(phaseAcc >> 23) - 64
+          : 191 - (int32_t)(phaseAcc >> 23);
+      break;
+    case SAWTOOTH:
+    default:
+      Vout = (phaseAcc >> 24) - 128;
+      break;
+  }
   Vout = Vout >> (8 - knob3.getRotation());
   analogWrite(OUTR_PIN, Vout + 128);
 }
@@ -295,17 +314,18 @@ void scanKeysTask(void * pvParameters) {
   const TickType_t xFrequency = 20/portTICK_PERIOD_MS;
   TickType_t xLastWakeTime = xTaskGetTickCount();
   std::bitset<12> prevKeys(0xFFF); // all keys released initially (active low)
+  bool prevKnob3Press = true;       // active low, so true = released
 
   while(1){
     vTaskDelayUntil( &xLastWakeTime, xFrequency );
     uint32_t tempStepSize = 0;
 
-    for(int i = 0; i < 4; i++){
+    for(int i = 0; i < 6; i++){
       setRow(i);
       delayMicroseconds(3);
       std::bitset<4> cols = readCols();
       xSemaphoreTake(sysState.mutex, portMAX_DELAY);
-      sysState.inputs[i*4] = cols[0];
+      sysState.inputs[i*4]   = cols[0];
       sysState.inputs[i*4+1] = cols[1];
       sysState.inputs[i*4+2] = cols[2];
       sysState.inputs[i*4+3] = cols[3];
@@ -314,6 +334,14 @@ void scanKeysTask(void * pvParameters) {
 
     // Update knob 3: A = row3 col0 (bit 12), B = row3 col1 (bit 13)
     knob3.update(sysState.inputs[12], sysState.inputs[13]);
+
+    // Knob 3 switch: row3 col2 (bit 14)
+    bool currKnob3Press = sysState.inputs[21];
+    if (!currKnob3Press && prevKnob3Press) {
+      uint8_t next = (__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED) + 1) % WAVEFORM_COUNT;
+      __atomic_store_n(&currentWaveform, next, __ATOMIC_RELAXED);
+    }
+    prevKnob3Press = currKnob3Press;
 
     xSemaphoreTake(sysState.mutex, portMAX_DELAY);
 
@@ -359,16 +387,23 @@ void loop() {
   u8g2.clearBuffer();         // clear the internal memory
   u8g2.setFont(u8g2_font_ncenB08_tr); // choose a suitable font
 
-  u8g2.setCursor(2,20);
+  // Row 1 (y=10): hex key inputs
+  u8g2.setCursor(2,10);
   xSemaphoreTake(sysState.mutex, portMAX_DELAY);
-  u8g2.print(sysState.inputs.to_ulong(),HEX);
-  u8g2.setCursor(66,30);
+  u8g2.print(sysState.inputs.to_ulong() & 0xFFF, HEX);
+  // Row 2 (y=20): RX message
+  u8g2.setCursor(2,20);
   u8g2.print((char) sysState.RX_Message[0]);
   u8g2.print(sysState.RX_Message[1]);
   u8g2.print(sysState.RX_Message[2]);
   xSemaphoreGive(sysState.mutex);
 
+  // Row 3 (y=30): note name, waveform, volume
   u8g2.drawStr(2, 30, (const char*)currentNote);
+  u8g2.drawStr(40, 30, waveformNames[__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED)]);
+  u8g2.setCursor(90, 30);
+  u8g2.print("Vol:");
+  u8g2.print(knob3.getRotation());
   u8g2.sendBuffer();          // transfer internal memory to the display
 
   //Toggle LED
