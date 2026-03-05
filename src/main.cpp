@@ -3,6 +3,10 @@
 #include <bitset>
 #include <STM32FreeRTOS.h>
 #include <ES_CAN.h>
+#include "simon_game.h"
+
+// Implemented : Waveform selection and Volume control with knob 3
+// Polyphony + Reverbe
 
 
 class Knob {
@@ -49,9 +53,18 @@ class Knob {
   const char* waveformNames[] = { "Saw", "Sqr", "Tri" };
   volatile uint8_t currentWaveform = SAWTOOTH;
 
+//Reverb toggle (knob 2 click)
+  volatile bool reverbEnabled = false;
+
+//Delay/reverb buffer (4096 samples = ~186ms at 22kHz)
+  #define FX_BUF_SIZE 4096
+  #define FX_BUF_MASK (FX_BUF_SIZE - 1)
+  int16_t fxBuffer[FX_BUF_SIZE] = {0};
+  uint16_t fxWriteIdx = 0;
+
 //Constants
   const uint32_t interval = 100; //Display update interval
-  volatile uint32_t currentStepSize = 0;
+  volatile uint32_t stepSizeArray[12] = {0};
   volatile const char* currentNote = "";
   QueueHandle_t msgInQ;
   QueueHandle_t msgOutQ;
@@ -99,24 +112,56 @@ U8G2_SSD1305_128X32_ADAFRUIT_F_HW_I2C u8g2(U8G2_R0);
 HardwareTimer sampleTimer(TIM1);
 
 void sampleISR() {
-  static uint32_t phaseAcc = 0;
-  phaseAcc += currentStepSize;
+  static uint32_t phaseAccs[12] = {0};
 
-  int32_t Vout;
   uint8_t waveform = __atomic_load_n(&currentWaveform, __ATOMIC_RELAXED);
-  switch (waveform) {
-    case SQUARE:
-      Vout = (phaseAcc >> 31) ? 127 : -128;
-      break;
-    case TRIANGLE:
-      Vout = (phaseAcc >> 23) < 128 ? (int32_t)(phaseAcc >> 23) - 64
-          : 191 - (int32_t)(phaseAcc >> 23);
-      break;
-    case SAWTOOTH:
-    default:
-      Vout = (phaseAcc >> 24) - 128;
-      break;
+  int32_t Vout = 0;
+  uint8_t activeVoices = 0;
+
+  for (int i = 0; i < 12; i++) {
+    uint32_t stepSize = __atomic_load_n(&stepSizeArray[i], __ATOMIC_RELAXED);
+    if (stepSize == 0) continue;
+    activeVoices++;
+    phaseAccs[i] += stepSize;
+
+    int32_t sample;
+    switch (waveform) {
+      case SQUARE:
+        sample = (phaseAccs[i] >> 31) ? 127 : -128;
+        break;
+      case TRIANGLE:
+        sample = (phaseAccs[i] >> 23) < 128
+               ? (int32_t)(phaseAccs[i] >> 23) - 64
+               : 191 - (int32_t)(phaseAccs[i] >> 23);
+        break;
+      case SAWTOOTH:
+      default:
+        sample = (phaseAccs[i] >> 24) - 128;
+        break;
+    }
+    Vout += sample;
   }
+
+  // Divide by number of active voices to keep amplitude constant
+  if (activeVoices > 1) Vout /= activeVoices;
+
+  // Apply reverb if enabled
+  if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED)) {
+    int32_t reverb = 0;
+    reverb += fxBuffer[(fxWriteIdx - 1103) & FX_BUF_MASK] >> 1;
+    reverb += fxBuffer[(fxWriteIdx - 1637) & FX_BUF_MASK] >> 2;
+    reverb += fxBuffer[(fxWriteIdx - 2267) & FX_BUF_MASK] >> 3;
+    reverb += fxBuffer[(fxWriteIdx - 3251) & FX_BUF_MASK] >> 4;
+    fxBuffer[fxWriteIdx & FX_BUF_MASK] = (int16_t)Vout;
+    Vout = constrain(Vout + reverb, -128, 127);
+  } else {
+    fxBuffer[fxWriteIdx & FX_BUF_MASK] = (int16_t)Vout;
+  }
+  fxWriteIdx = (fxWriteIdx + 1) & FX_BUF_MASK;
+
+  if      (Vout >  127) Vout =  127;
+  else if (Vout < -128) Vout = -128;
+
   Vout = Vout >> (8 - knob3.getRotation());
   analogWrite(OUTR_PIN, Vout + 128);
 }
@@ -296,16 +341,15 @@ void decodeTask(void * pvParameters) {
     uint8_t octave = localMsg[1];
     uint8_t note = localMsg[2];
 
-    if (type == 'R') {
-      __atomic_store_n(&currentStepSize, (uint32_t)0, __ATOMIC_RELAXED);
-    } else if (type == 'P') {
-      uint32_t stepSize = stepSizes[note];
-      if (octave > 4) {
-        stepSize <<= (octave - 4);
-      } else if (octave < 4) {
-        stepSize >>= (4 - octave);
+    if (note < 12) {
+      if (type == 'R') {
+        __atomic_store_n(&stepSizeArray[note], (uint32_t)0, __ATOMIC_RELAXED);
+      } else if (type == 'P') {
+        uint32_t stepSize = stepSizes[note];
+        if (octave > 4) stepSize <<= (octave - 4);
+        else if (octave < 4) stepSize >>= (4 - octave);
+        __atomic_store_n(&stepSizeArray[note], stepSize, __ATOMIC_RELAXED);
       }
-      __atomic_store_n(&currentStepSize, stepSize, __ATOMIC_RELAXED);
     }
   }
 }
@@ -315,10 +359,10 @@ void scanKeysTask(void * pvParameters) {
   TickType_t xLastWakeTime = xTaskGetTickCount();
   std::bitset<12> prevKeys(0xFFF); // all keys released initially (active low)
   bool prevKnob3Press = true;       // active low, so true = released
+  bool prevKnob2Press = true;
 
   while(1){
     vTaskDelayUntil( &xLastWakeTime, xFrequency );
-    uint32_t tempStepSize = 0;
 
     for(int i = 0; i < 6; i++){
       setRow(i);
@@ -335,13 +379,21 @@ void scanKeysTask(void * pvParameters) {
     // Update knob 3: A = row3 col0 (bit 12), B = row3 col1 (bit 13)
     knob3.update(sysState.inputs[12], sysState.inputs[13]);
 
-    // Knob 3 switch: row3 col2 (bit 14)
+    // Knob 3 switch: row5 col1 = bit 21 — cycle waveform on press
     bool currKnob3Press = sysState.inputs[21];
     if (!currKnob3Press && prevKnob3Press) {
       uint8_t next = (__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED) + 1) % WAVEFORM_COUNT;
       __atomic_store_n(&currentWaveform, next, __ATOMIC_RELAXED);
     }
     prevKnob3Press = currKnob3Press;
+
+    // Knob 2 switch: row5 col0 = bit 20 — toggle reverb on press
+    bool currKnob2Press = sysState.inputs[20];
+    if (!currKnob2Press && prevKnob2Press) {
+      bool next = !__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED);
+      __atomic_store_n(&reverbEnabled, next, __ATOMIC_RELAXED);
+    }
+    prevKnob2Press = currKnob2Press;
 
     xSemaphoreTake(sysState.mutex, portMAX_DELAY);
 
@@ -364,15 +416,16 @@ void scanKeysTask(void * pvParameters) {
       prevKeys[i] = currKey;
     }
 
+    currentNote = "";
     for(int i = 0; i < 12; i++){
       if(sysState.inputs[i] == 0){
-        tempStepSize = stepSizes[i];
-        currentNote = noteNames[i];
-        break;
+        __atomic_store_n(&stepSizeArray[i], stepSizes[i], __ATOMIC_RELAXED);
+        currentNote = noteNames[i]; // display last pressed
+      } else {
+        __atomic_store_n(&stepSizeArray[i], (uint32_t)0, __ATOMIC_RELAXED);
       }
     }
     xSemaphoreGive(sysState.mutex);
-    currentStepSize = tempStepSize;
   }
 }
 
@@ -398,10 +451,11 @@ void loop() {
   u8g2.print(sysState.RX_Message[2]);
   xSemaphoreGive(sysState.mutex);
 
-  // Row 3 (y=30): note name, waveform, volume
-  u8g2.drawStr(2, 30, (const char*)currentNote);
-  u8g2.drawStr(40, 30, waveformNames[__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED)]);
-  u8g2.setCursor(90, 30);
+  // Row 3 (y=30): note | waveform | effect | volume
+  u8g2.drawStr(2,  30, (const char*)currentNote);
+  u8g2.drawStr(30, 30, waveformNames[__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED)]);
+  if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED)) u8g2.drawStr(60, 30, "Rev");
+  u8g2.setCursor(96, 30);
   u8g2.print("Vol:");
   u8g2.print(knob3.getRotation());
   u8g2.sendBuffer();          // transfer internal memory to the display
