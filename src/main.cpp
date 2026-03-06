@@ -72,6 +72,10 @@ class Knob {
 
   Knob knob3(0, 8, 8);
 
+  // Simon game state
+  SimonGame simonGame;
+  volatile bool simonMode = false;  // false = synth display, true = simon display
+
   struct {
     std::bitset<32> inputs;
     uint8_t RX_Message[8];
@@ -360,11 +364,13 @@ void scanKeysTask(void * pvParameters) {
   std::bitset<12> prevKeys(0xFFF); // all keys released initially (active low)
   bool prevKnob3Press = true;       // active low, so true = released
   bool prevKnob2Press = true;
+  bool prevKnob0Press = true;
+  bool prevSimonKeys[SIMON_NOTE_COUNT] = {true, true, true, true};
 
   while(1){
     vTaskDelayUntil( &xLastWakeTime, xFrequency );
 
-    for(int i = 0; i < 6; i++){
+    for(int i = 0; i < 7; i++){
       setRow(i);
       delayMicroseconds(3);
       std::bitset<4> cols = readCols();
@@ -394,6 +400,27 @@ void scanKeysTask(void * pvParameters) {
       __atomic_store_n(&reverbEnabled, next, __ATOMIC_RELAXED);
     }
     prevKnob2Press = currKnob2Press;
+
+    // Knob 1 switch: row6 col1 = bit 25 — toggle simon mode
+    bool currKnob0Press = sysState.inputs[25];
+    if (!currKnob0Press && prevKnob0Press) {
+      bool next = !__atomic_load_n(&simonMode, __ATOMIC_RELAXED);
+      __atomic_store_n(&simonMode, next, __ATOMIC_RELAXED);
+      if (next) simonInit(simonGame);
+    }
+    prevKnob0Press = currKnob0Press;
+
+    // Simon game key input (rightmost 4 white keys: F=5, G=7, A=9, B=11)
+    if (__atomic_load_n(&simonMode, __ATOMIC_RELAXED)) {
+      uint32_t now = millis();
+      for (int i = 0; i < SIMON_NOTE_COUNT; i++) {
+        bool currKey = sysState.inputs[simonKeyMap[i]];
+        if (!currKey && prevSimonKeys[i]) {
+          simonHandleKeyPress(simonGame, i, now);
+        }
+        prevSimonKeys[i] = currKey;
+      }
+    }
 
     xSemaphoreTake(sysState.mutex, portMAX_DELAY);
 
@@ -437,28 +464,34 @@ void loop() {
   next += interval;
 
   //Update display
-  u8g2.clearBuffer();         // clear the internal memory
-  u8g2.setFont(u8g2_font_ncenB08_tr); // choose a suitable font
+  if (__atomic_load_n(&simonMode, __ATOMIC_RELAXED)) {
+    simonUpdate(simonGame, millis());
+    simonDrawDisplay(u8g2, simonGame);
+    u8g2.sendBuffer();
+  } else {
+    u8g2.clearBuffer();         // clear the internal memory
+    u8g2.setFont(u8g2_font_ncenB08_tr); // choose a suitable font
 
-  // Row 1 (y=10): hex key inputs
-  u8g2.setCursor(2,10);
-  xSemaphoreTake(sysState.mutex, portMAX_DELAY);
-  u8g2.print(sysState.inputs.to_ulong() & 0xFFF, HEX);
-  // Row 2 (y=20): RX message
-  u8g2.setCursor(2,20);
-  u8g2.print((char) sysState.RX_Message[0]);
-  u8g2.print(sysState.RX_Message[1]);
-  u8g2.print(sysState.RX_Message[2]);
-  xSemaphoreGive(sysState.mutex);
+    // Row 1 (y=10): hex key inputs
+    u8g2.setCursor(2,10);
+    xSemaphoreTake(sysState.mutex, portMAX_DELAY);
+    u8g2.print(sysState.inputs.to_ulong() & 0xFFF, HEX);
+    // Row 2 (y=20): RX message
+    u8g2.setCursor(2,20);
+    u8g2.print((char) sysState.RX_Message[0]);
+    u8g2.print(sysState.RX_Message[1]);
+    u8g2.print(sysState.RX_Message[2]);
+    xSemaphoreGive(sysState.mutex);
 
-  // Row 3 (y=30): note | waveform | effect | volume
-  u8g2.drawStr(2,  30, (const char*)currentNote);
-  u8g2.drawStr(30, 30, waveformNames[__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED)]);
-  if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED)) u8g2.drawStr(60, 30, "Rev");
-  u8g2.setCursor(96, 30);
-  u8g2.print("Vol:");
-  u8g2.print(knob3.getRotation());
-  u8g2.sendBuffer();          // transfer internal memory to the display
+    // Row 3 (y=30): note | waveform | effect | volume
+    u8g2.drawStr(2,  30, (const char*)currentNote);
+    u8g2.drawStr(30, 30, waveformNames[__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED)]);
+    if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED)) u8g2.drawStr(60, 30, "Rev");
+    u8g2.setCursor(96, 30);
+    u8g2.print("Vol:");
+    u8g2.print(knob3.getRotation());
+    u8g2.sendBuffer();          // transfer internal memory to the display
+  }
 
   //Toggle LED
   digitalToggle(LED_BUILTIN);
