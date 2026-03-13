@@ -60,16 +60,22 @@ uint16_t fxWriteIdx = 0;
 #define MAX_VOICES 24
 const uint32_t interval = 100;
 volatile uint32_t stepSizeArray[MAX_VOICES] = {0};
+volatile uint8_t g_activeVoices = 0;
+volatile uint8_t globalEvent[3] = {'-', '-', '-'}; 
+volatile uint16_t remoteKeyMatrix = 0xFFF;
 volatile const char* currentNote = "";
 QueueHandle_t msgInQ;
 QueueHandle_t msgOutQ;
 SemaphoreHandle_t CAN_TX_Semaphore;
+volatile int32_t masterVolume = 8;
+volatile int32_t attackTime = 0;
 
 Knob knob3(0, 8, 8);     // Volume
 Knob knob0(1, 8, 4);     // Octave (1-8)
 
 SimonGame simonGame;
 volatile bool simonMode = false;
+
 
 // Multi-module state
 volatile bool westDetect = false;
@@ -118,7 +124,9 @@ void sampleISR() {
 
   for (int i = 0; i < MAX_VOICES; i++) {
     uint32_t stepSize = __atomic_load_n(&stepSizeArray[i], __ATOMIC_RELAXED);
+    
     if (stepSize == 0) continue;
+    
     activeVoices++;
     phaseAccs[i] += stepSize;
 
@@ -141,6 +149,7 @@ void sampleISR() {
   }
 
   if (activeVoices > 1) Vout /= activeVoices;
+  g_activeVoices = activeVoices;
 
   if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED)) {
     int32_t reverb = 0;
@@ -156,7 +165,13 @@ void sampleISR() {
   fxWriteIdx = (fxWriteIdx + 1) & FX_BUF_MASK;
 
   Vout = constrain(Vout, -128, 127);
-  Vout = Vout >> (8 - knob3.getRotation());
+  int32_t currentVol = __atomic_load_n(&masterVolume, __ATOMIC_RELAXED);
+  
+  if (currentVol == 0) {
+    Vout = 0; 
+  } else {
+    Vout = Vout >> (8 - currentVol); 
+  }
   analogWrite(OUTR_PIN, Vout + 128);
 }
 
@@ -305,17 +320,29 @@ void decodeTask(void * pvParameters) {
     uint8_t octave = localMsg[1];
     uint8_t note   = localMsg[2];
 
+    __atomic_store_n(&globalEvent[0], type, __ATOMIC_RELAXED);
+    __atomic_store_n(&globalEvent[1], octave, __ATOMIC_RELAXED);
+    __atomic_store_n(&globalEvent[2], note, __ATOMIC_RELAXED);
+
+    if (type == 'V') {
+      __atomic_store_n(&masterVolume, octave, __ATOMIC_RELAXED);
+      continue; 
+    }
+
     if (note >= 12) continue;
     uint8_t slot = note + 12;
 
     if (type == 'R') {
       __atomic_store_n(&stepSizeArray[slot], (uint32_t)0, __ATOMIC_RELAXED);
+      __atomic_or_fetch(&remoteKeyMatrix, (1 << note), __ATOMIC_RELAXED);
     } else if (type == 'P') {
       uint32_t stepSize = stepSizes[note];
       if (octave > 4) stepSize <<= (octave - 4);
       else if (octave < 4) stepSize >>= (4 - octave);
       __atomic_store_n(&stepSizeArray[slot], stepSize, __ATOMIC_RELAXED);
-    }
+      currentNote = noteNames[note];  
+      __atomic_and_fetch(&remoteKeyMatrix, ~(1 << note), __ATOMIC_RELAXED);
+    } 
   }
 }
 
@@ -344,6 +371,7 @@ void scanKeysTask(void * pvParameters) {
     }
 
     // Knob rotation updates
+    int32_t prevVolume = __atomic_load_n(&masterVolume, __ATOMIC_RELAXED);
     knob3.update(sysState.inputs[12], sysState.inputs[13]);
     knob0.update(sysState.inputs[18], sysState.inputs[19]);
 
@@ -355,6 +383,21 @@ void scanKeysTask(void * pvParameters) {
     __atomic_store_n(&isConnected, west || east, __ATOMIC_RELAXED);
 
     // Knob 3 switch — cycle waveform
+    if (!west) {
+      int32_t currentVolume = knob3.getRotation();
+      __atomic_store_n(&masterVolume, currentVolume, __ATOMIC_RELAXED);
+
+      if (currentVolume != prevVolume) {
+        uint8_t TX_Message[8] = {0};
+        TX_Message[0] = 'V'; 
+        TX_Message[1] = currentVolume;
+        xQueueSend(msgOutQ, TX_Message, portMAX_DELAY);
+      }
+    } else {
+      __atomic_store_n(&attackTime, knob3.getRotation(), __ATOMIC_RELAXED);
+    }
+
+    // Knob 3 switch - cycle waveform
     bool currKnob3Press = sysState.inputs[21];
     if (!currKnob3Press && prevKnob3Press) {
       uint8_t next = (__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED) + 1) % WAVEFORM_COUNT;
@@ -389,31 +432,41 @@ void scanKeysTask(void * pvParameters) {
       }
     }
 
-    // Process keys: send CAN messages and play locally
+    // Process keys: send CAN messages and play locally + introduce offset
     xSemaphoreTake(sysState.mutex, portMAX_DELAY);
     uint8_t octave = knob0.getRotation();
+    if (__atomic_load_n(&westDetect, __ATOMIC_RELAXED)) {
+      octave += 1;
+    }
 
     for (int i = 0; i < 12; i++) {
       bool currKey = sysState.inputs[i];
       if (currKey != prevKeys[i]) {
         uint8_t TX_Message[8] = {0};
-        TX_Message[0] = currKey ? 'R' : 'P';
+        if (!currKey) { 
+          TX_Message[0] = 'P';
+          currentNote = noteNames[i]; 
+        } else { 
+          TX_Message[0] = 'R';
+        }
         TX_Message[1] = octave;
         TX_Message[2] = i;
+        __atomic_store_n(&globalEvent[0], TX_Message[0], __ATOMIC_RELAXED);
+        __atomic_store_n(&globalEvent[1], TX_Message[1], __ATOMIC_RELAXED);
+        __atomic_store_n(&globalEvent[2], TX_Message[2], __ATOMIC_RELAXED);
+
         xQueueSend(msgOutQ, TX_Message, portMAX_DELAY);
       }
       prevKeys[i] = currKey;
     }
 
     // Local playback (slots 0-11), remote via decodeTask (slots 12-23)
-    currentNote = "";
     for (int i = 0; i < 12; i++) {
       if (sysState.inputs[i] == 0) {
         uint32_t stepSize = stepSizes[i];
         if (octave > 4) stepSize <<= (octave - 4);
         else if (octave < 4) stepSize >>= (4 - octave);
         __atomic_store_n(&stepSizeArray[i], stepSize, __ATOMIC_RELAXED);
-        currentNote = noteNames[i];
       } else {
         __atomic_store_n(&stepSizeArray[i], (uint32_t)0, __ATOMIC_RELAXED);
       }
@@ -421,7 +474,6 @@ void scanKeysTask(void * pvParameters) {
     xSemaphoreGive(sysState.mutex);
   }
 }
-
 void loop() {
   static uint32_t next = millis();
   while (millis() < next);
@@ -436,29 +488,54 @@ void loop() {
     u8g2.setFont(u8g2_font_ncenB08_tr);
 
     xSemaphoreTake(sysState.mutex, portMAX_DELAY);
+    uint16_t localMatrix = sysState.inputs.to_ulong() & 0xFFF;
+    uint16_t unifiedMatrix = localMatrix & __atomic_load_n(&remoteKeyMatrix, __ATOMIC_RELAXED);
+    
     u8g2.setCursor(2, 10);
-    u8g2.print(sysState.inputs.to_ulong() & 0xFFF, HEX);
+    u8g2.print(unifiedMatrix, HEX); 
+
     u8g2.setCursor(2, 20);
-    u8g2.print((char)sysState.RX_Message[0]);
-    u8g2.print(sysState.RX_Message[1]);
-    u8g2.print(sysState.RX_Message[2]);
+    u8g2.print((char)__atomic_load_n(&globalEvent[0], __ATOMIC_RELAXED)); 
+    u8g2.print(__atomic_load_n(&globalEvent[1], __ATOMIC_RELAXED));       
+    if (__atomic_load_n(&globalEvent[0], __ATOMIC_RELAXED) != 'V') {
+      u8g2.print(__atomic_load_n(&globalEvent[2], __ATOMIC_RELAXED)); 
+    }
     xSemaphoreGive(sysState.mutex);
 
-    u8g2.drawStr(2, 30, (const char*)currentNote);
+    if (currentNote[0] != '\0') {
+      u8g2.drawStr(2, 30, (const char*)currentNote);
+    }
+
+    if (__atomic_load_n(&g_activeVoices, __ATOMIC_RELAXED) > 0) {
+      u8g2.drawStr(2, 30, (const char*)currentNote);
+    }
+    
+    // Waveform (Saw/Sqr/Tri)
     u8g2.drawStr(22, 30, waveformNames[__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED)]);
-    if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED))
+    
+    // Reverb Status
+    if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED)) {
       u8g2.drawStr(44, 30, "Rv");
+    }
+    
+    // Octave Pitch
     u8g2.setCursor(60, 30);
     u8g2.print("O");
     u8g2.print(knob0.getRotation());
+    
+    // CAN Topology Identifier
     if (__atomic_load_n(&isConnected, __ATOMIC_RELAXED)) {
       u8g2.drawStr(80, 30, __atomic_load_n(&eastDetect, __ATOMIC_RELAXED) ? "TX" : "RX");
     }
+    
+    // Master Volume
     u8g2.setCursor(96, 30);
     u8g2.print("V");
-    u8g2.print(knob3.getRotation());
-    u8g2.sendBuffer();
-  }
+    u8g2.print(__atomic_load_n(&masterVolume, __ATOMIC_RELAXED));
+
+    // Hardware transmission: Flushes the memory buffer to the physical OLED
+    u8g2.sendBuffer(); 
+  } 
 
   digitalToggle(LED_BUILTIN);
 }
