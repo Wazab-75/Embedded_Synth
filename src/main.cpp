@@ -71,7 +71,8 @@ QueueHandle_t msgInQ;
 QueueHandle_t msgOutQ;
 SemaphoreHandle_t CAN_TX_Semaphore;
 
-volatile int32_t masterVolume = 8;
+volatile int32_t targetVolume = 8;   // set by knob / CAN
+volatile int32_t currentVolume = 8;  // applied in ISR, stepped at zero-crossings only
 volatile int32_t attackTime = 0;
 
 Knob knob3(0, 8, 8);  // Volume
@@ -137,6 +138,7 @@ const char* noteNames[] = {
 
 void setRow(uint8_t rowIdx);
 void scanKeysTask(void * pvParameters);
+void displayUpdateTask(void * pvParameters);
 void decodeTask(void * pvParameters);
 void CAN_TX_Task(void * pvParameters);
 void CAN_RX_ISR(void);
@@ -191,11 +193,16 @@ void sampleISR() {
   }
   fxWriteIdx = (fxWriteIdx + 1) & FX_BUF_MASK;
 
-  // Volume (log taper via right shift)
+  // Volume (log taper via right shift, stepped at zero-crossings to avoid clicks)
   Vout = constrain(Vout, -128, 127);
-  int32_t currentVol = __atomic_load_n(&masterVolume, __ATOMIC_RELAXED);
-  if (currentVol == 0) Vout = 0;
-  else Vout = Vout >> (8 - currentVol);
+  if (Vout >= -2 && Vout <= 2) {
+    int32_t target = __atomic_load_n(&targetVolume, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&currentVolume, __ATOMIC_RELAXED) != target)
+      __atomic_store_n(&currentVolume, target, __ATOMIC_RELAXED);
+  }
+  int32_t activeVol = __atomic_load_n(&currentVolume, __ATOMIC_RELAXED);
+  if (activeVol == 0) Vout = 0;
+  else Vout = Vout >> (8 - activeVol);
 
   analogWrite(OUTR_PIN, Vout + 128);
 }
@@ -275,7 +282,19 @@ void decodeTask(void * pvParameters) {
     __atomic_store_n(&globalEvent[2], note, __ATOMIC_RELAXED);
 
     if (type == 'V') {
-      __atomic_store_n(&masterVolume, octave, __ATOMIC_RELAXED);
+      __atomic_store_n(&targetVolume, octave, __ATOMIC_RELAXED);
+      continue;
+    }
+
+    if (type == 'M') {
+      bool entering = (octave == 1);
+      __atomic_store_n(&simonMode, entering, __ATOMIC_RELAXED);
+      if (entering) simonInit(simonGame);
+      continue;
+    }
+
+    if (type == 'L') {
+      digitalToggle(LED_BUILTIN);
       continue;
     }
 
@@ -308,7 +327,6 @@ void scanKeysTask(void * pvParameters) {
   bool prevKnob0Press = true;
   uint32_t knob0PressStart = 0;
   bool knob0Held = false;
-  bool prevSimonKeys[SIMON_NOTE_COUNT] = {true, true, true, true};
 
   while (1) {
     vTaskDelayUntil(&xLastWakeTime, xFrequency);
@@ -331,7 +349,7 @@ void scanKeysTask(void * pvParameters) {
     xSemaphoreGive(sysState.mutex);
 
     // Knob rotations
-    int32_t prevVolume = __atomic_load_n(&masterVolume, __ATOMIC_RELAXED);
+    int32_t prevVolume = __atomic_load_n(&targetVolume, __ATOMIC_RELAXED);
     knob3.update(localInputs[12], localInputs[13]);
     knob0.update(localInputs[18], localInputs[19]);
 
@@ -345,7 +363,7 @@ void scanKeysTask(void * pvParameters) {
     // Volume control (knob 3 rotation, shared via CAN)
     if (!west) {
       int32_t currentVolume = knob3.getRotation();
-      __atomic_store_n(&masterVolume, currentVolume, __ATOMIC_RELAXED);
+      __atomic_store_n(&targetVolume, currentVolume, __ATOMIC_RELAXED);
       if (currentVolume != prevVolume) {
         uint8_t TX_Message[8] = {0};
         TX_Message[0] = 'V';
@@ -371,12 +389,16 @@ void scanKeysTask(void * pvParameters) {
     }
     prevKnob2Press = currKnob2Press;
 
-    // Knob 1 switch: toggle simon mode
+    // Knob 1 switch: toggle simon mode (broadcast to remote board)
     bool currKnob1Press = localInputs[25];
     if (!currKnob1Press && prevKnob1Press) {
       bool next = !__atomic_load_n(&simonMode, __ATOMIC_RELAXED);
       __atomic_store_n(&simonMode, next, __ATOMIC_RELAXED);
       if (next) simonInit(simonGame);
+      uint8_t TX_Message[8] = {0};
+      TX_Message[0] = 'M';
+      TX_Message[1] = next ? 1 : 0;
+      xQueueSend(msgOutQ, TX_Message, portMAX_DELAY);
     }
     prevKnob1Press = currKnob1Press;
 
@@ -387,7 +409,7 @@ void scanKeysTask(void * pvParameters) {
       knob0Held = false;
     }
     if (!currKnob0Press && !knob0Held) {
-      if (millis() - knob0PressStart >= 3000) {
+      if (millis() - knob0PressStart >= 1000) {
         knob0Held = true;
         if (__atomic_load_n(&autoplayMode, __ATOMIC_RELAXED)) {
           __atomic_store_n(&autoplayMode, false, __ATOMIC_RELAXED);
@@ -406,17 +428,23 @@ void scanKeysTask(void * pvParameters) {
       } else {
         autoplayNext(autoplay);
       }
+      uint8_t ledMsg[8] = {0};
+      ledMsg[0] = 'L';
+      xQueueSend(msgOutQ, ledMsg, portMAX_DELAY);
     }
     prevKnob0Press = currKnob0Press;
 
     // Simon game key input
     if (__atomic_load_n(&simonMode, __ATOMIC_RELAXED)) {
-      uint32_t now = millis();
-      for (int i = 0; i < SIMON_NOTE_COUNT; i++) {
-        bool currKey = localInputs[simonKeyMap[i]];
-        if (!currKey && prevSimonKeys[i])
-          simonHandleKeyPress(simonGame, i, now);
-        prevSimonKeys[i] = currKey;
+      std::bitset<12> unifiedMatrix(
+        localInputs.to_ulong() & 0xFFF &
+        (uint32_t)__atomic_load_n(&remoteKeyMatrix, __ATOMIC_RELAXED));
+      SimonState prevSimonState = simonGame.state;
+      simonHandleKeyPress(simonGame, unifiedMatrix, millis());
+      if (prevSimonState != SIMON_SUCCESS && simonGame.state == SIMON_SUCCESS) {
+        uint8_t ledMsg[8] = {0};
+        ledMsg[0] = 'L';
+        xQueueSend(msgOutQ, ledMsg, portMAX_DELAY);
       }
     }
 
@@ -523,60 +551,68 @@ void setup() {
   TaskHandle_t canTxHandle = NULL;
   xTaskCreate(CAN_TX_Task, "CAN_TX", 64, NULL, 2, &canTxHandle);
 
+  TaskHandle_t displayHandle = NULL;
+  xTaskCreate(displayUpdateTask, "display", 256, NULL, 1, &displayHandle);
+
   vTaskStartScheduler();
 }
 
-// Display update every 100ms
+// Display update task (100ms period)
 
-void loop() {
-  static uint32_t next = millis();
-  while (millis() < next);
-  next += interval;
+void displayUpdateTask(void * pvParameters) {
+  const TickType_t xFrequency = 100 / portTICK_PERIOD_MS;
+  TickType_t xLastWakeTime = xTaskGetTickCount();
 
-  if (__atomic_load_n(&autoplayMode, __ATOMIC_RELAXED)) {
-    autoplayDrawDisplay(u8g2, autoplay, millis());
-    u8g2.sendBuffer();
-  } else if (__atomic_load_n(&simonMode, __ATOMIC_RELAXED)) {
-    simonUpdate(simonGame, millis());
-    simonDrawDisplay(u8g2, simonGame);
-    u8g2.sendBuffer();
-  } else {
-    u8g2.clearBuffer();
-    u8g2.setFont(u8g2_font_ncenB08_tr);
+  while (1) {
+    vTaskDelayUntil(&xLastWakeTime, xFrequency);
 
-    xSemaphoreTake(sysState.mutex, portMAX_DELAY);
-    uint16_t localMatrix = sysState.inputs.to_ulong() & 0xFFF;
-    uint16_t unifiedMatrix = localMatrix & __atomic_load_n(&remoteKeyMatrix, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&autoplayMode, __ATOMIC_RELAXED)) {
+      autoplayDrawDisplay(u8g2, autoplay, millis());
+      u8g2.sendBuffer();
+    } else if (__atomic_load_n(&simonMode, __ATOMIC_RELAXED)) {
+      simonUpdate(simonGame, millis());
+      simonDrawDisplay(u8g2, simonGame);
+      u8g2.sendBuffer();
+    } else {
+      u8g2.clearBuffer();
+      u8g2.setFont(u8g2_font_ncenB08_tr);
 
-    u8g2.setCursor(2, 10);
-    u8g2.print(unifiedMatrix, HEX);
-    u8g2.setCursor(88, 10);
-    u8g2.print(waveformNames[__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED)]);
-    u8g2.print(" O");
-    u8g2.print(knob0.getRotation());
+      xSemaphoreTake(sysState.mutex, portMAX_DELAY);
+      uint16_t localMatrix = sysState.inputs.to_ulong() & 0xFFF;
+      uint16_t unifiedMatrix = localMatrix & __atomic_load_n(&remoteKeyMatrix, __ATOMIC_RELAXED);
 
-    uint8_t ev0 = __atomic_load_n(&globalEvent[0], __ATOMIC_RELAXED);
-    if (ev0 == 'P' || ev0 == 'R' || ev0 == 'V') {
-      u8g2.setCursor(2, 20);
-      u8g2.print((char)ev0);
-      u8g2.print(__atomic_load_n(&globalEvent[1], __ATOMIC_RELAXED));
-      if (ev0 != 'V')
-        u8g2.print(__atomic_load_n(&globalEvent[2], __ATOMIC_RELAXED));
+      u8g2.setCursor(2, 10);
+      u8g2.print(unifiedMatrix, HEX);
+      u8g2.setCursor(88, 10);
+      u8g2.print(waveformNames[__atomic_load_n(&currentWaveform, __ATOMIC_RELAXED)]);
+      u8g2.print(" O");
+      u8g2.print(knob0.getRotation());
+
+      uint8_t ev0 = __atomic_load_n(&globalEvent[0], __ATOMIC_RELAXED);
+      if (ev0 == 'P' || ev0 == 'R' || ev0 == 'V') {
+        u8g2.setCursor(2, 20);
+        u8g2.print((char)ev0);
+        u8g2.print(__atomic_load_n(&globalEvent[1], __ATOMIC_RELAXED));
+        if (ev0 != 'V')
+          u8g2.print(__atomic_load_n(&globalEvent[2], __ATOMIC_RELAXED));
+      }
+      xSemaphoreGive(sysState.mutex);
+
+      if (__atomic_load_n(&g_activeVoices, __ATOMIC_RELAXED) > 0)
+        u8g2.drawStr(2, 30, (const char*)currentNote);
+      if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED))
+        u8g2.drawStr(30, 30, "Rv");
+      if (__atomic_load_n(&isConnected, __ATOMIC_RELAXED))
+        u8g2.drawStr(50, 30, __atomic_load_n(&eastDetect, __ATOMIC_RELAXED) ? "TX" : "RX");
+      u8g2.setCursor(80, 30);
+      u8g2.print("Vol ");
+      u8g2.print(__atomic_load_n(&targetVolume, __ATOMIC_RELAXED));
+
+      u8g2.sendBuffer();
     }
-    xSemaphoreGive(sysState.mutex);
 
-    if (__atomic_load_n(&g_activeVoices, __ATOMIC_RELAXED) > 0)
-      u8g2.drawStr(2, 30, (const char*)currentNote);
-    if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED))
-      u8g2.drawStr(30, 30, "Rv");
-    if (__atomic_load_n(&isConnected, __ATOMIC_RELAXED))
-      u8g2.drawStr(50, 30, __atomic_load_n(&eastDetect, __ATOMIC_RELAXED) ? "TX" : "RX");
-    u8g2.setCursor(80, 30);
-    u8g2.print("Vol ");
-    u8g2.print(__atomic_load_n(&masterVolume, __ATOMIC_RELAXED));
-
-    u8g2.sendBuffer();
+    digitalToggle(LED_BUILTIN);
   }
-
-  digitalToggle(LED_BUILTIN);
 }
+
+void loop() {}
