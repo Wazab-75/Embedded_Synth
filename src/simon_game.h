@@ -3,6 +3,7 @@
 
 #include <U8g2lib.h>
 #include <stdint.h>
+#include <bitset>
 
 #define SIMON_MAX_LEN 20
 #define SIMON_NOTE_COUNT 4
@@ -33,7 +34,7 @@ struct SimonGame {
 void simonInit(SimonGame &game);
 void simonStartNewRound(SimonGame &game);
 void simonUpdate(SimonGame &game, uint32_t now);
-bool simonHandleKeyPress(SimonGame &game, uint8_t noteIndex, uint32_t now);
+bool simonHandleKeyPress(SimonGame &game, std::bitset<12> unifiedMatrix, uint32_t now);
 void simonDrawDisplay(U8G2_SSD1305_128X32_ADAFRUIT_F_HW_I2C &u8g2, SimonGame &game);
 
 #endif
