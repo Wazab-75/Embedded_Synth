@@ -66,25 +66,38 @@ void simonUpdate(SimonGame &g, uint32_t now) {
   }
 }
 
-bool simonHandleKeyPress(SimonGame &g, uint8_t noteIndex, uint32_t now) {
-  if (g.state == SIMON_IDLE) { 
-    simonStartNewRound(g); 
-    return true; 
-  }
-  
-  if (g.state != SIMON_WAITING) return false;
+bool simonHandleKeyPress(SimonGame &g, std::bitset<12> unifiedMatrix, uint32_t now) {
+  static std::bitset<12> prevMatrix(0xFFF);  // all high = nothing pressed at init
 
-  if (noteIndex == g.sequence[g.inputIndex]) {
-    if (++g.inputIndex >= g.length) {
-      g.state = SIMON_SUCCESS;
-      g.score = g.length;
-      g.lastStepTime = now;
+  bool anyHandled = false;
+
+  for (int i = 0; i < SIMON_NOTE_COUNT; i++) {
+    uint8_t bit = simonKeyMap[i];
+    bool currPressed = !unifiedMatrix[bit];  // active-low: 0 = pressed
+    bool prevPressed = !prevMatrix[bit];
+
+    if (currPressed && !prevPressed) {       // rising edge (new press)
+      if (g.state == SIMON_IDLE) {
+        simonStartNewRound(g);
+        anyHandled = true;
+      } else if (g.state == SIMON_WAITING) {
+        if (i == g.sequence[g.inputIndex]) {
+          if (++g.inputIndex >= g.length) {
+            g.state = SIMON_SUCCESS;
+            g.score = g.length;
+            g.lastStepTime = now;
+          }
+          anyHandled = true;
+        } else {
+          g.state = SIMON_FAIL;
+          g.lastStepTime = now;
+        }
+      }
     }
-    return true;
   }
-  g.state = SIMON_FAIL;
-  g.lastStepTime = now;
-  return false;
+
+  prevMatrix = unifiedMatrix;
+  return anyHandled;
 }
 
 static void drawNoteBox(U8G2_SSD1305_128X32_ADAFRUIT_F_HW_I2C &u8g2,
