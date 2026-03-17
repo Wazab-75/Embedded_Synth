@@ -1,0 +1,48 @@
+================================================================================
+				TIMING ANALYSIS
+================================================================================
+
+UTILIZATION TABLE
+------------------
+All values normalized to microseconds (us) for architectural consistency.
+
+Task (i)      | Period (Ti)   | WCET (Ci)     | Util (Ui=Ci/Ti) | Reasoning
+--------------|---------------|---------------|-----------------|---------------
+Audio ISR     | 45.45 us      | 21.0 us       | 0.4621          | [1]
+Key Scan      | 20,000 us     | 50.0 us       | 0.0025          | [2]
+CAN Decode    | 25,200 us     | 0.16 us       | 0.000006        | [3]
+OLED Display  | 100,000 us    | 16,238 us     | 0.1624          | [4]
+--------------|---------------|---------------|-----------------|---------------
+TOTAL         |               |               | Utotal = 0.6270 | 
+--------------------------------------------------------------------------------
+
+REASONING KEY:
+[1] Audio engine calculates new samples at 22,000 Hz (1 / 22,000).
+[2] Task throttled to 20ms to handle physical debouncing and CAN bus updates.
+[3] Aperiodic task; worst-case assumes a full 36-message CAN queue burst.
+[4] Display throttled to 10Hz to ensure I2C bus health and readability.
+
+
+CRITICAL INSTANT ANALYSIS & SCHEDULABILITY PROOF
+-----------------------------------------------
+To ensure the architectural integrity of the real-time synthesizer, a Worst-Case 
+Execution Time (WCET) analysis was performed. By simulating maximum 
+computational load—specifically 24 active oscillators with multi-tap reverb 
+and full key-matrix saturation—the individual task utilizations were 
+calculated.
+
+The total system utilization (Utotal) was measured at 0.627 (62.7%). Under 
+the Liu & Layland criterion for Rate-Monotonic Scheduling (RMS), the 
+sufficient condition for schedulability for a four-task system is defined as:
+
+    U <= 4 * (2^(1/4) - 1)  approx. 0.756
+
+As our measured Utotal < 0.756, the system is provably stable. Furthermore, 
+the significant temporal difference between the high-priority Audio ISR 
+(T=45.45us) and the low-priority Display task (C=16,238us) validates the 
+need of the Preemptive RTOS. Without preemption, the display 
+update would induce a catastrophic 16.2ms blocking delay, resulting in 
+audible phase-discontinuity (glitching). Our architecture successfully 
+mitigates this via priority-based preemption.
+
+================================================================================
