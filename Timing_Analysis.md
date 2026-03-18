@@ -13,33 +13,32 @@
 | `CAN_TX_ISR` | Interrupt | CAN peripheral | ~0.7 ms per frame |
 
 ## 2. Utilisation Table
+This table reflects the **Worst-Case Execution Time (WCET)** derived from empirical testing in an isolated diagnostic environment. Utilization ($U_i$) is calculated as the ratio of Total Execution Time to the Task Period.
 
-| Task | Period (Ti) | Execs/period | WCET/exec (Ci) | Total Ci | Util (Ui) | Notes |
+| Task | Period ($T_i$) | Execs/period | WCET/exec ($C_i$) | Total $C_i$ | Util ($U_i$) | Notes |
 |------|-------------|-------------|-----------------|----------|-----------|-------|
-| Audio ISR | 45.45 us | 1 | 21.0 us | 21.0 us | 0.4621 | [1] |
-| Key Scan | 20,000 us | 1 | 100 us | 100 us | 0.0050 | [2] |
-| CAN Decode | 25,200 us | 36 | 5 us | 180 us | 0.0071 | [3] |
-| CAN Transmit | 60,000 us | 36 | 5 us | 180 us | 0.0030 | [4] |
-| Display | 100,000 us | 1 | 16,238 us | 16,238 us | 0.1624 | [5] |
-| **Total** | | | | | **0.6396** | |
+| Audio ISR | 45.45 us | 1 | **19.78 us** | 19.78 us | **0.4352** | [1] |
+| Key Scan | 20,000 us | 1 | **218.62 us** | 218.62 us | **0.0109** | [2] |
+| CAN Decode | 25,200 us | 36 | **9.84 us** | 354.24 us | **0.0141** | [3] |
+| CAN Transmit | 60,000 us | 36 | 5.00 us | 180.00 us | **0.0030** | [4] |
+| Display | 100,000 us | 1 | **15,602.31 us** | 15,602.31 us | **0.1560** | [5] |
+| **Total** | | | | | **0.6192** | |
 
-1. 22 kHz sample rate. Worst case: 24 oscillators + reverb.
-2. 20 ms period. Scans 7 rows, decodes knobs, generates up to 12 CAN messages.
-3. Aperiodic; 36-message queue fills in 25.2 ms at minimum CAN frame time (~0.7 ms).
-4. Aperiodic; 12 messages per scan iteration, queue of 36 fills in 60 ms.
-5. 100 ms period. Dominated by I2C transfer in `u8g2.sendBuffer()`.
+1. **Audio ISR**: Worst-case scenario (24 oscillators + multi-tap reverb). Measured via iterative hardware timing.
+2. **Key Scan**: 20 ms period. Measured by forcing a worst-case path involving 12 simultaneous key-state changes and CAN message generations.
+3. **CAN Decode**: Measured by saturating the incoming queue with a 36-message burst to verify the maximum overhead of state updates and mutex locks.
+4. **CAN Transmit**: Theoretical estimate for atomic peripheral write and semaphore overhead.
+5. **Display**: 100 ms period. Dominated by I2C transfer. Measured during peak Simon Game rendering.
 
 ## 3. Schedulability Proof
 
-Liu & Layland sufficient condition for 5 tasks under Rate-Monotonic Scheduling:
+The **Liu & Layland** sufficient condition for 5 tasks under Rate-Monotonic Scheduling is:
 
-```
-U <= 5 * (2^(1/5) - 1) ≈ 0.743
-```
+$$U \le 5 \times (2^{1/5} - 1) \approx 0.743$$
 
-Utotal = 0.6396 < 0.743, so the system is schedulable under worst-case conditions.
+**$U_{total} = 0.6192 < 0.743$**
 
-The audio ISR runs at hardware interrupt priority above all RTOS tasks and cannot miss its deadline. Without preemption, the display task (16.2 ms WCET) would block the key scan, causing audible glitching. The RTOS scheduler prevents this: `scanKeysTask` (priority 2) preempts `displayUpdateTask` (priority 1).
+As the total system utilization is strictly below the sufficient bound, the system is analytically guaranteed to be schedulable under worst-case conditions. The processor maintains an idle margin of approximately **38.08%**. The high-priority `scanKeysTask` (RTOS 2) successfully preempts the `displayUpdateTask` (RTOS 1), preventing the 15.6 ms display execution from causing audible jitter or input lag.annot miss its deadline. Without preemption, the display task (16.2 ms WCET) would block the key scan, causing audible glitching. The RTOS scheduler prevents this: `scanKeysTask` (priority 2) preempts `displayUpdateTask` (priority 1).
 
 ## 4. Priority Assignment
 
