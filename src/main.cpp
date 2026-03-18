@@ -6,6 +6,17 @@
 #include "simon_game.h"
 #include "autoplay.h"
 
+// Build configuration (uncomment to override auto-detect):
+// #define SENDER_ONLY      // Module sends CAN key messages but does not play sound
+// #define RECEIVER_ONLY    // Module plays sound from CAN messages but does not send
+
+// Timing test (uncomment one to measure WCET):
+// #define TEST_SCANKEYS
+// #define TEST_DISPLAY
+// #define TEST_DECODE
+// #define DISABLE_THREADS     // Disables thread creation for isolated testing
+// #define DISABLE_SAMPLE_ISR  // Disables audio ISR for isolated testing
+
 // Knob class (thread-safe via atomics, ISR-safe)
 
 class Knob {
@@ -60,7 +71,6 @@ int16_t fxBuffer[FX_BUF_SIZE] = {0};
 uint16_t fxWriteIdx = 0;
 
 #define MAX_VOICES 24  // 0-11 local, 12-23 remote (CAN)
-const uint32_t interval = 100;
 volatile uint32_t stepSizeArray[MAX_VOICES] = {0};
 volatile uint8_t g_activeVoices = 0;
 volatile uint8_t globalEvent[3] = {'-', '-', '-'};
@@ -73,7 +83,6 @@ SemaphoreHandle_t CAN_TX_Semaphore;
 
 volatile int32_t targetVolume = 8;   // set by knob / CAN
 volatile int32_t currentVolume = 8;  // applied in ISR, stepped at zero-crossings only
-volatile int32_t attackTime = 0;
 
 Knob knob3(0, 8, 8);  // Volume
 Knob knob0(1, 8, 4);  // Octave
@@ -238,7 +247,7 @@ std::bitset<4> readCols() {
   return result;
 }
 
-// CAN bus ISRs and TX task 
+// CAN bus ISRs and TX task
 
 void CAN_RX_ISR(void) {
   uint8_t RX_Message_ISR[8];
@@ -260,76 +269,77 @@ void CAN_TX_Task(void * pvParameters) {
   }
 }
 
-//  CAN decode task
+// CAN decode task
 
 void decodeTask(void * pvParameters) {
+  #ifdef TEST_DECODE
+  {
+    uint8_t localMsg[8];
+    xQueueReceive(msgInQ, localMsg, 0);
+  #else
   while (1) {
     uint8_t localMsg[8];
     xQueueReceive(msgInQ, localMsg, portMAX_DELAY);
+  #endif
 
     xSemaphoreTake(sysState.mutex, portMAX_DELAY);
     memcpy(sysState.RX_Message, localMsg, 8);
     xSemaphoreGive(sysState.mutex);
 
-    if (!__atomic_load_n(&isConnected, __ATOMIC_RELAXED)) continue;
+    if (__atomic_load_n(&isConnected, __ATOMIC_RELAXED)) {
+      uint8_t type   = localMsg[0];
+      uint8_t octave = localMsg[1];
+      uint8_t note   = localMsg[2];
 
-    uint8_t type   = localMsg[0];
-    uint8_t octave = localMsg[1];
-    uint8_t note   = localMsg[2];
+      __atomic_store_n(&globalEvent[0], type, __ATOMIC_RELAXED);
+      __atomic_store_n(&globalEvent[1], octave, __ATOMIC_RELAXED);
+      __atomic_store_n(&globalEvent[2], note, __ATOMIC_RELAXED);
 
-    __atomic_store_n(&globalEvent[0], type, __ATOMIC_RELAXED);
-    __atomic_store_n(&globalEvent[1], octave, __ATOMIC_RELAXED);
-    __atomic_store_n(&globalEvent[2], note, __ATOMIC_RELAXED);
-
-    if (type == 'V') {
-      __atomic_store_n(&targetVolume, octave, __ATOMIC_RELAXED);
-      continue;
-    }
-
-    if (type == 'M') {
-      bool entering = (octave == 1);
-      __atomic_store_n(&simonMode, entering, __ATOMIC_RELAXED);
-      if (entering) simonInit(simonGame);
-      continue;
-    }
-
-    if (type == 'L') {
-      digitalToggle(LED_BUILTIN);
-      continue;
-    }
-
-    if (note >= 12) continue;
-    uint8_t slot = note + 12;
-
-    if (type == 'R') {
-      __atomic_store_n(&stepSizeArray[slot], (uint32_t)0, __ATOMIC_RELAXED);
-      __atomic_or_fetch(&remoteKeyMatrix, (1 << note), __ATOMIC_RELAXED);
-    } else if (type == 'P') {
-      uint32_t stepSize = stepSizes[note];
-      if (octave > 4) stepSize <<= (octave - 4);
-      else if (octave < 4) stepSize >>= (4 - octave);
-      __atomic_store_n(&stepSizeArray[slot], stepSize, __ATOMIC_RELAXED);
-      currentNote = noteNames[note];
-      __atomic_and_fetch(&remoteKeyMatrix, ~(1 << note), __ATOMIC_RELAXED);
+      if (type == 'V') {
+        __atomic_store_n(&targetVolume, octave, __ATOMIC_RELAXED);
+      } else if (type == 'M') {
+        bool entering = (octave == 1);
+        __atomic_store_n(&simonMode, entering, __ATOMIC_RELAXED);
+        if (entering) simonInit(simonGame);
+      } else if (type == 'L') {
+        digitalToggle(LED_BUILTIN);
+      } else if (note < 12) {
+        uint8_t slot = note + 12;
+        if (type == 'R') {
+          __atomic_store_n(&stepSizeArray[slot], (uint32_t)0, __ATOMIC_RELAXED);
+          __atomic_or_fetch(&remoteKeyMatrix, (1 << note), __ATOMIC_RELAXED);
+        } else if (type == 'P') {
+          uint32_t stepSize = stepSizes[note];
+          if (octave > 4) stepSize <<= (octave - 4);
+          else if (octave < 4) stepSize >>= (4 - octave);
+          __atomic_store_n(&stepSizeArray[slot], stepSize, __ATOMIC_RELAXED);
+          currentNote = noteNames[note];
+          __atomic_and_fetch(&remoteKeyMatrix, ~(1 << note), __ATOMIC_RELAXED);
+        }
+      }
     }
   }
 }
 
-//  Key scan task (20ms period) 
+// Key scan task (20ms period)
 
 void scanKeysTask(void * pvParameters) {
   const TickType_t xFrequency = 20 / portTICK_PERIOD_MS;
   TickType_t xLastWakeTime = xTaskGetTickCount();
-  std::bitset<12> prevKeys(0xFFF);
-  bool prevKnob3Press = true;
-  bool prevKnob2Press = true;
-  bool prevKnob1Press = true;
-  bool prevKnob0Press = true;
-  uint32_t knob0PressStart = 0;
-  bool knob0Held = false;
+  static std::bitset<12> prevKeys(0xFFF);
+  static bool prevKnob3Press = true;
+  static bool prevKnob2Press = true;
+  static bool prevKnob1Press = true;
+  static bool prevKnob0Press = true;
+  static uint32_t knob0PressStart = 0;
+  static bool knob0Held = false;
 
+  #ifdef TEST_SCANKEYS
+  {  // Single iteration for timing measurement
+  #else
   while (1) {
     vTaskDelayUntil(&xLastWakeTime, xFrequency);
+  #endif
 
     // Scan all 7 rows
     for (int i = 0; i < 7; i++) {
@@ -361,17 +371,16 @@ void scanKeysTask(void * pvParameters) {
     __atomic_store_n(&isConnected, west || east, __ATOMIC_RELAXED);
 
     // Volume control (knob 3 rotation, shared via CAN)
+    // Only the westmost module controls volume; east modules receive it via CAN 'V'
     if (!west) {
-      int32_t currentVolume = knob3.getRotation();
-      __atomic_store_n(&targetVolume, currentVolume, __ATOMIC_RELAXED);
-      if (currentVolume != prevVolume) {
+      int32_t currentVol = knob3.getRotation();
+      __atomic_store_n(&targetVolume, currentVol, __ATOMIC_RELAXED);
+      if (currentVol != prevVolume) {
         uint8_t TX_Message[8] = {0};
         TX_Message[0] = 'V';
-        TX_Message[1] = currentVolume;
+        TX_Message[1] = currentVol;
         xQueueSend(msgOutQ, TX_Message, portMAX_DELAY);
       }
-    } else {
-      __atomic_store_n(&attackTime, knob3.getRotation(), __ATOMIC_RELAXED);
     }
 
     // Knob 3 switch: cycle waveform
@@ -448,11 +457,12 @@ void scanKeysTask(void * pvParameters) {
       }
     }
 
-    // Key press/release detection and CAN transmission
     uint8_t octave = knob0.getRotation();
     if (__atomic_load_n(&westDetect, __ATOMIC_RELAXED))
       octave += 1;
 
+    // CAN transmission: detect key changes and send messages
+    #ifndef RECEIVER_ONLY
     for (int i = 0; i < 12; i++) {
       bool currKey = localInputs[i];
       if (currKey != prevKeys[i]) {
@@ -472,8 +482,9 @@ void scanKeysTask(void * pvParameters) {
       }
       prevKeys[i] = currKey;
     }
+    #endif
 
-    // Local playback (slots 0-11), remote handled by decodeTask (slots 12-23)
+    #ifndef SENDER_ONLY
     if (!__atomic_load_n(&autoplayMode, __ATOMIC_RELAXED)) {
       for (int i = 0; i < 12; i++) {
         if (localInputs[i] == 0) {
@@ -488,9 +499,9 @@ void scanKeysTask(void * pvParameters) {
     } else {
       autoplayUpdate(autoplay, stepSizeArray, millis());
     }
+    #endif
   }
 }
-
 
 void setup() {
   pinMode(RA0_PIN, OUTPUT);
@@ -538,12 +549,55 @@ void setup() {
 
   Serial.begin(9600);
 
+  #ifndef DISABLE_SAMPLE_ISR
   sampleTimer.setOverflow(22000, HERTZ_FORMAT);
   sampleTimer.attachInterrupt(sampleISR);
   sampleTimer.resume();
+  #endif
 
+  // Timing test: measure WCET of individual tasks over 32 iterations
+  #ifdef TEST_SCANKEYS
+  msgOutQ = xQueueCreate(384, 8); // larger queue to avoid blocking
+  uint32_t startTime = micros();
+  for (int iter = 0; iter < 32; iter++) {
+    scanKeysTask(NULL);
+  }
+  Serial.print("scanKeysTask x32: ");
+  Serial.print(micros() - startTime);
+  Serial.println(" us");
+  while(1);
+  #endif
+
+  #ifdef TEST_DISPLAY
+  uint32_t startTime = micros();
+  for (int iter = 0; iter < 32; iter++) {
+    displayUpdateTask(NULL);
+  }
+  Serial.print("displayUpdateTask x32: ");
+  Serial.print(micros() - startTime);
+  Serial.println(" us");
+  while(1);
+  #endif
+
+  #ifdef TEST_DECODE
+  // Fill queue with test messages
+  for (int i = 0; i < 32; i++) {
+    uint8_t testMsg[8] = {'P', 4, (uint8_t)(i % 12), 0, 0, 0, 0, 0};
+    xQueueSend(msgInQ, testMsg, 0);
+  }
+  uint32_t startTime = micros();
+  for (int iter = 0; iter < 32; iter++) {
+    decodeTask(NULL);
+  }
+  Serial.print("decodeTask x32: ");
+  Serial.print(micros() - startTime);
+  Serial.println(" us");
+  while(1);
+  #endif
+
+  #ifndef DISABLE_THREADS
   TaskHandle_t scanKeysHandle = NULL;
-  xTaskCreate(scanKeysTask, "scanKeys", 64, NULL, 1, &scanKeysHandle);
+  xTaskCreate(scanKeysTask, "scanKeys", 64, NULL, 2, &scanKeysHandle);
 
   TaskHandle_t decodeHandle = NULL;
   xTaskCreate(decodeTask, "decode", 64, NULL, 2, &decodeHandle);
@@ -553,6 +607,7 @@ void setup() {
 
   TaskHandle_t displayHandle = NULL;
   xTaskCreate(displayUpdateTask, "display", 256, NULL, 1, &displayHandle);
+  #endif
 
   vTaskStartScheduler();
 }
@@ -563,8 +618,12 @@ void displayUpdateTask(void * pvParameters) {
   const TickType_t xFrequency = 100 / portTICK_PERIOD_MS;
   TickType_t xLastWakeTime = xTaskGetTickCount();
 
+  #ifdef TEST_DISPLAY
+  {
+  #else
   while (1) {
     vTaskDelayUntil(&xLastWakeTime, xFrequency);
+  #endif
 
     if (__atomic_load_n(&autoplayMode, __ATOMIC_RELAXED)) {
       autoplayDrawDisplay(u8g2, autoplay, millis());
@@ -598,15 +657,15 @@ void displayUpdateTask(void * pvParameters) {
       }
       xSemaphoreGive(sysState.mutex);
 
-      if (__atomic_load_n(&g_activeVoices, __ATOMIC_RELAXED) > 0)
-        u8g2.drawStr(2, 30, (const char*)currentNote);
-      if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED))
-        u8g2.drawStr(30, 30, "Rv");
-      if (__atomic_load_n(&isConnected, __ATOMIC_RELAXED))
-        u8g2.drawStr(50, 30, __atomic_load_n(&eastDetect, __ATOMIC_RELAXED) ? "TX" : "RX");
-      u8g2.setCursor(80, 30);
+      u8g2.setCursor(2, 30);
       u8g2.print("Vol ");
       u8g2.print(__atomic_load_n(&targetVolume, __ATOMIC_RELAXED));
+      if (__atomic_load_n(&g_activeVoices, __ATOMIC_RELAXED) > 0)
+        u8g2.drawStr(44, 30, (const char*)currentNote);
+      if (__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED))
+        u8g2.drawStr(70, 30, "Rv");
+      if (__atomic_load_n(&isConnected, __ATOMIC_RELAXED))
+        u8g2.drawStr(90, 30, __atomic_load_n(&eastDetect, __ATOMIC_RELAXED) ? "TX" : "RX");
 
       u8g2.sendBuffer();
     }
