@@ -38,7 +38,7 @@ $$U \le 5 \times (2^{1/5} - 1) \approx 0.743$$
 
 **$U_{total} = 0.6192 < 0.743$**
 
-As the total system utilization is strictly below the sufficient bound, the system is analytically guaranteed to be schedulable under worst-case conditions. The processor maintains an idle margin of approximately **38.08%**. The high-priority `scanKeysTask` (RTOS 2) successfully preempts the `displayUpdateTask` (RTOS 1), preventing the 15.6 ms display execution from causing audible jitter or input lag.annot miss its deadline. Without preemption, the display task (16.2 ms WCET) would block the key scan, causing audible glitching. The RTOS scheduler prevents this: `scanKeysTask` (priority 2) preempts `displayUpdateTask` (priority 1).
+As the total system utilization is strictly below the sufficient bound, the system is analytically guaranteed to be schedulable under worst-case conditions. The processor maintains an idle margin of approximately **38.08%**. The high-priority `scanKeysTask` (RTOS 2) successfully preempts the `displayUpdateTask` (RTOS 1), preventing the 15.6 ms display execution from causing audible jitter or input lag.
 
 ## 4. Priority Assignment
 
