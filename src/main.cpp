@@ -391,14 +391,14 @@ void scanKeysTask(void * pvParameters) {
     }
     prevKnob3Press = currKnob3Press;
 
-    // Knob 2 switch: toggle reverb
+    // Knob 0 switch: toggle reverb
     bool currKnob2Press = localInputs[20];
     if (!currKnob2Press && prevKnob2Press) {
       __atomic_store_n(&reverbEnabled, !__atomic_load_n(&reverbEnabled, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     }
     prevKnob2Press = currKnob2Press;
 
-    // Knob 1 switch: toggle simon mode (broadcast to remote board)
+    // Knob 2 switch: toggle simon mode (broadcast to remote board)
     bool currKnob1Press = localInputs[25];
     if (!currKnob1Press && prevKnob1Press) {
       bool next = !__atomic_load_n(&simonMode, __ATOMIC_RELAXED);
@@ -411,7 +411,7 @@ void scanKeysTask(void * pvParameters) {
     }
     prevKnob1Press = currKnob1Press;
 
-    // Knob 0 switch: short press = enter/cycle autoplay, hold 3s = exit
+    // Knob 1 switch: short press = enter/cycle autoplay, hold 3s = exit
     bool currKnob0Press = localInputs[24];
     if (!currKnob0Press && prevKnob0Press) {
       knob0PressStart = millis();
