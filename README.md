@@ -53,3 +53,8 @@ src/
 ## Real-Time Analysis
 
 See [Timing_Analysis.md](Timing_Analysis.md) for the full schedulability proof, shared data structures, and deadlock analysis.
+
+## Video Presentation
+
+https://github.com/user-attachments/assets/2ed39519-90dc-4f0f-9298-2017ea131296
+
